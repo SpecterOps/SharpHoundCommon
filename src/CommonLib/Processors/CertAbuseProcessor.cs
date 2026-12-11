@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -352,17 +353,18 @@ namespace SharpHoundCommonLib.Processors
             var ret = new BoolRegistryAPIResult();
             var data = GetCAConfigurationValue(target, caName, "InterfaceFlags");
 
-            ret.Collected = data.Collected;
-            if (!data.Collected)
+            var keyMissing = data.Collected && data.FailureReason == RegistryAccessor.MissingKeyFailureReason;
+            ret.Collected = data.Collected && !keyMissing;
+            if (!ret.Collected)
             {
+                ret.FailureReason = data.FailureReason;
                 await SendComputerStatus(new CSVComputerStatus {
-                    Status = data.FailureReason,
+                    Status = keyMissing ? new Win32Exception(SHRegistryKey.ErrorFileNotFound).Message : ret.FailureReason,
                     Task = nameof(IsRPCEncryptionEnforced),
                     ComputerName = target,
                     ObjectId = computerObjectId
                 });
 
-                ret.FailureReason = data.FailureReason;
                 return ret;
             }
 

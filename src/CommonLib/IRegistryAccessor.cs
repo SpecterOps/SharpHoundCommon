@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Globalization;
 using System.IO;
 using System.Security;
 using System.Threading.Tasks;
@@ -14,6 +15,9 @@ namespace SharpHoundCommonLib {
     }
 
     public class RegistryAccessor : IRegistryAccessor {
+        // Normalize both missing-key Win32 statuses to ERROR_FILE_NOT_FOUND in FailureReason.
+        internal static readonly string MissingKeyFailureReason =
+            SHRegistryKey.ErrorFileNotFound.ToString(CultureInfo.InvariantCulture);
         private readonly ILogger _log;
         private readonly AdaptiveTimeout _adaptiveTimeout;
 
@@ -26,9 +30,12 @@ namespace SharpHoundCommonLib {
             var data = new RegistryResult();
 
             try {
-                using (var baseKey = OpenRemoteRegistry(target)) {
-                    var value = baseKey.GetValue(subkey, subvalue);
+                using (var baseKey = ConnectToRegistry(RegistryHive.LocalMachine, target).GetAwaiter().GetResult()) {
+                    if (!baseKey.TryReadValue(subkey, subvalue, out var value)) {
+                        data.FailureReason = MissingKeyFailureReason;
+                    }
                     data.Value = value;
+                    // The lookup completed. Callers can use the reason to distinguish an absent key from an absent value.
                     data.Collected = true;
                 }
             } 
@@ -73,6 +80,10 @@ namespace SharpHoundCommonLib {
         /// <exception cref="System.Security.SecurityException"></exception>
         /// <exception cref="UnauthorizedAccessException"></exception>
         public async Task<IRegistryKey> Connect(RegistryHive hive, string machineName) {
+            return await ConnectToRegistry(hive, machineName);
+        }
+
+        private async Task<SHRegistryKey> ConnectToRegistry(RegistryHive hive, string machineName) {
             var remoteKey = await _adaptiveTimeout.ExecuteWithTimeout((_) => RegistryKey.OpenRemoteBaseKey(hive, machineName));
             if (remoteKey.IsSuccess)
                 return new SHRegistryKey(remoteKey.Value);
