@@ -193,7 +193,7 @@ namespace SharpHoundCommonLib {
             if (domain.ConfigurationNamingContext == null) metadata.TopologyRead = true;
             ReadOptionalMetadata(domain.Name, "domain trust topology", ref metadata.TopologyRead, () => {
                 var request = new SearchRequest("CN=Partitions," + domain.ConfigurationNamingContext,
-                    "(&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=2))",
+                    CommonFilters.ForestDomainCrossRefs,
                     SearchScope.OneLevel, "nCName", "trustParent", "distinguishedName");
                 // Materialize every page before publishing topology. An incomplete search
                 // cannot establish that a missing trustParent denotes a tree root.

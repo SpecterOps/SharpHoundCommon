@@ -1062,6 +1062,10 @@ namespace CommonLibTest.Facades
             return (true, _forest.Name);
         }
 
+        IAsyncEnumerable<Result<string>> ILdapUtils.GetForestDomains(string domain, CancellationToken cancellationToken) {
+            throw new NotImplementedException();
+        }
+
         public ActiveDirectorySecurityDescriptor MakeSecurityDescriptor()
         {
             var mockSecurityDescriptor = new Mock<ActiveDirectorySecurityDescriptor>();

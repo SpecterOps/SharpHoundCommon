@@ -71,6 +71,10 @@ Controlled resolution tries SSL first, using `SSLPort` (default 636). An SSL ope
 
 With `Server` configured, every resolver read stays on that host with referrals and automatic reconnection disabled. Discovered PDC and controller names are returned as metadata. A supplied DNS domain or NetBIOS alias must match the target's advertised identity; a mismatch fails controlled resolution. DNS matches, including single-label names, are accepted before requiring a NetBIOS cross-reference. Unavailable SID, PDC, controller, or trust metadata preserves successful core resolution without changing endpoints or invoking legacy enrichment.
 
+## Forest domain enumeration
+
+`ILdapUtils.GetForestDomains(domain)` enumerates the DNS names of every domain in the forest that contains `domain`, through the configured LDAP connection pool. It replaces `System.DirectoryServices.ActiveDirectory.Forest.Domains` for callers that previously reached the forest through a framework `Domain` object. It performs the same search that `Forest.Domains` does: a one-level search of `CN=Partitions` in the configuration naming context for `crossRef` objects with both the `CrossRefSystemFlags.NtdsNC` and `CrossRefSystemFlags.NtdsDomain` `systemFlags` bits set (`CommonFilters.ForestDomainCrossRefs`), reading `dnsRoot`. Entries without a `dnsRoot` are skipped. A query failure yields a single failed result and ends enumeration. Domain SIDs are not included; resolve them with `GetDomainSidFromDomainName`.
+
 ## Relationship to SharpHoundRPC
 
 `SharpHoundCommon` depends on `SharpHoundRPC` and is intended to be the higher-level entry point. Most consumers should not reference `SharpHoundRPC` directly unless they need its lower-level SAM, LSA, NetAPI, or registry APIs.

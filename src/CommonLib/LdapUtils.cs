@@ -348,6 +348,47 @@ namespace SharpHoundCommonLib {
             return (false, null);
         }
 
+        public virtual IAsyncEnumerable<Result<string>> GetForestDomains(string domain,
+            CancellationToken cancellationToken = new()) {
+            return ReadForestDomains(PagedQuery(CreateForestDomainsQuery(domain), cancellationToken), _log);
+        }
+
+        /// <summary>
+        /// Builds the forest domain query: a one-level search of <c>CN=Partitions,&lt;configuration NC&gt;</c>
+        /// for domain crossRefs, mirroring <c>System.DirectoryServices.ActiveDirectory.Forest.GetDomains</c>.
+        /// The configuration naming context is replicated forest-wide, so any domain in the forest can answer.
+        /// </summary>
+        internal static LdapQueryParameters CreateForestDomainsQuery(string domain) {
+            return new LdapQueryParameters {
+                DomainName = domain,
+                NamingContext = NamingContext.Configuration,
+                RelativeSearchBase = "CN=Partitions",
+                SearchScope = SearchScope.OneLevel,
+                LDAPFilter = CommonFilters.ForestDomainCrossRefs,
+                Attributes = new[] { LDAPProperties.DnsRoot }
+            };
+        }
+
+        internal static async IAsyncEnumerable<Result<string>> ReadForestDomains(
+            IAsyncEnumerable<LdapResult<IDirectoryObject>> results, ILogger log) {
+            await foreach (var result in results) {
+                if (!result.IsSuccess) {
+                    yield return Result<string>.Fail(string.IsNullOrWhiteSpace(result.Error)
+                        ? "Forest domain query failed"
+                        : result.Error);
+                    yield break;
+                }
+
+                if (!result.Value.TryGetProperty(LDAPProperties.DnsRoot, out var dnsRoot) ||
+                    string.IsNullOrWhiteSpace(dnsRoot)) {
+                    log?.LogDebug("Skipping forest domain crossRef without a dnsRoot");
+                    continue;
+                }
+
+                yield return Result<string>.Ok(dnsRoot);
+            }
+        }
+
         public virtual async Task<(bool Success, string DomainName)> GetDomainNameFromSid(string sid) {
             string domainSid;
             try {

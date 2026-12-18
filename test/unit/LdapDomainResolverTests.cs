@@ -789,7 +789,7 @@ public class LdapDomainResolverTests {
             OnTopologyPage = request => {
                 Assert.Equal("CN=Partitions," + ConfigDn, request.DistinguishedName);
                 Assert.Equal(SearchScope.OneLevel, request.Scope);
-                Assert.Equal("(&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=2))", request.Filter);
+                Assert.Equal(CommonFilters.ForestDomainCrossRefs, request.Filter);
                 Assert.Equal(new[] { "nCName", "trustParent", "distinguishedName" }, request.Attributes.Cast<string>());
                 var control = Assert.IsType<PageResultRequestControl>(Assert.Single(request.Controls.Cast<DirectoryControl>()));
                 Assert.Equal(500, control.PageSize);

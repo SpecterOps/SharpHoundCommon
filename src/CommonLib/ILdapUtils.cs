@@ -92,6 +92,16 @@ namespace SharpHoundCommonLib {
 
         Task<(bool Success, string ForestName)> GetForest(string domain);
         /// <summary>
+        /// Enumerates the DNS names of every domain in the forest containing the specified domain, using
+        /// configured LDAP settings. Reads the domain crossRef objects one level under
+        /// <c>CN=Partitions</c> in the configuration naming context, the same objects .NET's
+        /// <c>Forest.Domains</c> reads. CrossRefs without a <c>dnsRoot</c> are skipped.
+        /// </summary>
+        /// <param name="domain">Any domain in the forest; null uses the configured target or discovery hint.</param>
+        /// <param name="cancellationToken">A cancellation token for the query.</param>
+        /// <returns>One successful result per domain name. A query failure yields one failed result and ends enumeration.</returns>
+        IAsyncEnumerable<Result<string>> GetForestDomains(string domain, CancellationToken cancellationToken = new());
+        /// <summary>
         /// Attempts to resolve an account name to its corresponding typed principal
         /// </summary>
         /// <param name="name">The account name to resolve</param>
