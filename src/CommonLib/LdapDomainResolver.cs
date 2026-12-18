@@ -17,13 +17,16 @@ namespace SharpHoundCommonLib {
         private readonly ConnectionFactory _createConnection;
         private readonly EnvironmentDomainReader _getEnvironmentDomain;
         private readonly Func<string, ILegacyDomain> _getLegacyDomain;
+        private readonly MachineDomainReader _getMachineDomain;
 
         // The shared factory preserves LDAP settings and leaves credentials unset when no
         // username is configured, allowing the bind to use ambient outbound credentials.
         internal LdapDomainResolver(LdapConfig config, ILogger log = null)
             : this(config, (target, ssl, pinServer) =>
                 new Connection(LdapConnectionFactory.Create(config, target, ssl, pinServer: pinServer)),
-                () => Environment.GetEnvironmentVariable("USERDNSDOMAIN"), log) { }
+                () => Environment.GetEnvironmentVariable("USERDNSDOMAIN"), log) {
+            _getMachineDomain = ReadMachineDomain;
+        }
 
         /// <summary>
         /// Resolves a domain name and default naming context; additional naming contexts may be null.
@@ -48,7 +51,8 @@ namespace SharpHoundCommonLib {
             var suppliedDomain = Normalize(domainName);
             var server = Normalize(_config.Server);
             // A configured server selects the endpoint, but does not override validation of
-            // an explicitly supplied domain. USERDNSDOMAIN is only a last-resort endpoint hint.
+            // an explicitly supplied domain. USERDNSDOMAIN and the machine domain are only
+            // last-resort endpoint hints.
             var target = previous?.Endpoint ?? server ?? suppliedDomain;
             if (target == null) {
                 // UserDomain describes the credential domain, which can differ from the local
@@ -58,6 +62,12 @@ namespace SharpHoundCommonLib {
             }
             if (target == null) {
                 target = Normalize(_getEnvironmentDomain());
+            }
+            if (target == null) {
+                // USERDNSDOMAIN is only set for interactive logons. Services, SYSTEM, and local
+                // accounts fall back to the domain the computer is joined to. This is a name only:
+                // the connection below still uses the configured LDAP settings.
+                target = Normalize(_getMachineDomain());
             }
             if (target == null) return false;
 
@@ -71,8 +81,9 @@ namespace SharpHoundCommonLib {
                     return TryReadIdentity(connection, suppliedDomain, target, previous, out metadata);
                 }
             }
-            catch (Exception e) when (e is LdapException || e is DirectoryOperationException ||
-                                      e is InvalidOperationException || e is ArgumentException) {
+            // Any failure is a failed resolution, as with the framework lookup this replaced;
+            // GetDomain callers rely on false rather than an exception.
+            catch (Exception e) {
                 metadata = null;
                 _log.LogDebug(e, "Controlled domain resolution failed for endpoint {Endpoint} using SSL {SSL}",
                     target, true);
@@ -90,8 +101,9 @@ namespace SharpHoundCommonLib {
                     return TryReadIdentity(connection, suppliedDomain, target, previous, out metadata);
                 }
             }
-            catch (Exception e) when (e is LdapException || e is DirectoryOperationException ||
-                                      e is InvalidOperationException || e is ArgumentException) {
+            // Any failure is a failed resolution, as with the framework lookup this replaced;
+            // GetDomain callers rely on false rather than an exception.
+            catch (Exception e) {
                 metadata = null;
                 _log.LogDebug(e, "Controlled domain resolution failed for endpoint {Endpoint} using SSL {SSL}",
                     target, false);
@@ -324,7 +336,8 @@ namespace SharpHoundCommonLib {
                 read();
                 completed = true;
             }
-            catch (Exception e) when (e is LdapException or DirectoryOperationException or InvalidOperationException or ArgumentException or FormatException) {
+            // Optional metadata must never fail core resolution, whatever the read throws.
+            catch (Exception e) {
                 _log.LogDebug(e, "Controlled domain resolution could not read additional metadata {Metadata} for domain {Domain}",
                     metadata, domainName);
             }

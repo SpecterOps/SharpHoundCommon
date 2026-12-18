@@ -9,6 +9,7 @@ using CommonLibTest.Facades;
 using SharpHoundCommonLib;
 using SharpHoundCommonLib.Enums;
 using SharpHoundCommonLib.LDAPQueries;
+using SharpHoundRPC.NetAPINative;
 using Xunit;
 
 namespace CommonLibTest;
@@ -81,15 +82,19 @@ public class LdapDomainResolverTests {
         internal readonly Queue<FakeConnection> Connections = new();
         internal readonly List<(string Target, bool Ssl, bool Pinned)> Attempts = new();
         internal int EnvironmentReads;
+        internal int MachineReads;
         internal readonly LdapDomainResolver Resolver;
 
-        internal Harness(LdapConfig config = null, string environmentDomain = null) {
+        internal Harness(LdapConfig config = null, string environmentDomain = null, string machineDomain = null) {
             Resolver = new LdapDomainResolver(config ?? new LdapConfig(), (target, ssl, pinned) => {
                 Attempts.Add((target, ssl, pinned));
                 return Connections.Dequeue();
             }, () => {
                 EnvironmentReads++;
                 return environmentDomain;
+            }, getMachineDomain: () => {
+                MachineReads++;
+                return machineDomain;
             });
         }
     }
@@ -915,5 +920,98 @@ public class LdapDomainResolverTests {
         Assert.Equal(TrustType.Unknown, domain.TrustTypes["example.test"]);
         Assert.Single(harness.Attempts);
         Assert.True(connection.Disposed);
+    }
+
+    [Fact]
+    public void TryResolve_UsesMachineDomainWhenNoOtherHint() {
+        var harness = new Harness(machineDomain: " child.example.test ");
+        var connection = new FakeConnection();
+        harness.Connections.Enqueue(connection);
+
+        Assert.True(harness.Resolver.TryResolve(null, out var domain));
+
+        Assert.Equal("CHILD.EXAMPLE.TEST", domain.Name);
+        Assert.Equal(("child.example.test", true, false), Assert.Single(harness.Attempts));
+        Assert.Equal(1, harness.EnvironmentReads);
+        Assert.Equal(1, harness.MachineReads);
+    }
+
+    [Theory]
+    [InlineData("dc.example.test", null, null, null)]
+    [InlineData(null, "child.example.test", null, null)]
+    [InlineData(null, null, "child.example.test", null)]
+    [InlineData(null, null, null, "child.example.test")]
+    public void TryResolve_MachineDomainIsOnlyReadWithoutOtherHints(string server, string suppliedDomain,
+        string userDomain, string environmentDomain) {
+        var harness = new Harness(new LdapConfig { Server = server, UserDomain = userDomain }, environmentDomain,
+            "machine.example.test");
+        harness.Connections.Enqueue(new FakeConnection());
+
+        Assert.True(harness.Resolver.TryResolve(suppliedDomain, out _));
+
+        Assert.Equal(0, harness.MachineReads);
+        Assert.NotEqual("machine.example.test", Assert.Single(harness.Attempts).Target);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(" ")]
+    public void TryResolve_NoHintIncludingMachineDomainDoesNotCreateConnection(string machineDomain) {
+        var harness = new Harness(machineDomain: machineDomain);
+
+        Assert.False(harness.Resolver.TryResolve(null, out var domain));
+
+        Assert.Null(domain);
+        Assert.Empty(harness.Attempts);
+        Assert.Equal(1, harness.MachineReads);
+    }
+
+    [Theory]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.StandaloneWorkstation, "WORKGROUP", null, null)]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.StandaloneServer, "WORKGROUP", null, null)]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.MemberWorkstation, "CHILD", "child.example.test", "child.example.test")]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.MemberServer, "CHILD", " child.example.test ", "child.example.test")]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.BackupDomainController, "CHILD", "child.example.test", "child.example.test")]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.PrimaryDomainController, "CHILD", "child.example.test", "child.example.test")]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.MemberWorkstation, "CHILD", null, "CHILD")]
+    [InlineData(NetAPIStructs.DsRoleMachineRole.MemberWorkstation, null, null, null)]
+    public void SelectMachineDomain_UsesJoinedDomainOnly(NetAPIStructs.DsRoleMachineRole role, string flatName,
+        string dnsName, string expected) {
+        var info = new NetAPIStructs.DsRolePrimaryDomainInfoBasic {
+            MachineRole = role,
+            DomainNameFlat = flatName,
+            DomainNameDns = dnsName
+        };
+
+        Assert.Equal(expected, LdapDomainResolver.SelectMachineDomain(info));
+    }
+
+    [Fact]
+    public void TryResolve_UnexpectedExceptionReturnsFailureAndStillRetriesPlaintext() {
+        var harness = new Harness();
+        var ssl = new FakeConnection { BindFailure = new BerConversionException() };
+        var plaintext = new FakeConnection { BindFailure = new NullReferenceException() };
+        harness.Connections.Enqueue(ssl);
+        harness.Connections.Enqueue(plaintext);
+
+        Assert.False(harness.Resolver.TryResolve("child.example.test", out var domain));
+
+        Assert.Null(domain);
+        Assert.Equal(new[] { true, false }, harness.Attempts.Select(x => x.Ssl));
+        Assert.True(ssl.Disposed);
+        Assert.True(plaintext.Disposed);
+    }
+
+    [Fact]
+    public void TryResolve_UnexpectedMetadataExceptionPreservesCoreResolution() {
+        var harness = new Harness();
+        harness.Connections.Enqueue(new FakeConnection {
+            OnPage = _ => throw new NullReferenceException()
+        });
+
+        Assert.True(harness.Resolver.TryResolve("child.example.test", out var domain));
+
+        Assert.Equal("CHILD.EXAMPLE.TEST", domain.Name);
+        Assert.Empty(domain.DomainControllerNames);
     }
 }

@@ -574,8 +574,11 @@ public class LdapUtilsDomainTests {
         using var utils = harness.CreateUtils();
         utils.SetLdapConfig(new LdapConfig { AllowUncontrolledDomainFallback = true, ForceSSL = true });
         Assert.False(utils.GetDomain(DomainName, out _));
+        // Failures are remembered for the retry interval, so each retry needs the clock moved past it.
+        harness.UtcNow = harness.UtcNow.AddSeconds(30);
         Assert.False(utils.GetDomain(DomainName, out _));
         harness.Legacy.FailCore = false;
+        harness.UtcNow = harness.UtcNow.AddSeconds(30);
         Assert.True(utils.GetDomain(DomainName, out _));
         Assert.Equal(3, harness.Legacy.DisposeCalls);
         Assert.Equal(3, harness.ConnectionAttempts);
@@ -592,9 +595,38 @@ public class LdapUtilsDomainTests {
         Assert.False(utils.GetDomain(DomainName, out var failed));
         Assert.Null(failed);
         harness.FailCore = false;
+        harness.UtcNow = harness.UtcNow.AddSeconds(30);
         Assert.True(utils.GetDomain(DomainName, out _));
         Assert.Equal(2, harness.ConnectionAttempts);
         Assert.Equal(0, harness.Legacy.DisposeCalls);
+    }
+
+    [Fact]
+    public void GetDomain_CoreFailureIsRememberedUntilBackoffExpires() {
+        var harness = new Harness { FailCore = true };
+        using var utils = harness.CreateUtils();
+        utils.SetLdapConfig(new LdapConfig { ForceSSL = true });
+        Assert.False(utils.GetDomain(DomainName, out _));
+        harness.FailCore = false;
+        harness.UtcNow = harness.UtcNow.AddSeconds(29);
+        Assert.False(utils.GetDomain(DomainName, out var cached));
+        Assert.Null(cached);
+        Assert.Equal(1, harness.ConnectionAttempts);
+        harness.UtcNow = harness.UtcNow.AddSeconds(1);
+        Assert.True(utils.GetDomain(DomainName, out _));
+        Assert.Equal(2, harness.ConnectionAttempts);
+    }
+
+    [Fact]
+    public void GetDomain_SetLdapConfigClearsRememberedFailure() {
+        var harness = new Harness { FailCore = true };
+        using var utils = harness.CreateUtils();
+        utils.SetLdapConfig(new LdapConfig { ForceSSL = true });
+        Assert.False(utils.GetDomain(DomainName, out _));
+        harness.FailCore = false;
+        utils.SetLdapConfig(new LdapConfig { ForceSSL = true });
+        Assert.True(utils.GetDomain(DomainName, out _));
+        Assert.Equal(2, harness.ConnectionAttempts);
     }
 
     [Fact]

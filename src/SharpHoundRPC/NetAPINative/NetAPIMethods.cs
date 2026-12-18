@@ -90,6 +90,40 @@ namespace SharpHoundRPC.NetAPINative
             return buffer.GetData<NetAPIStructs.DomainControllerInfo>();
         }
 
+        private const int DsRolePrimaryDomainInfoBasicLevel = 1;
+
+        /// <summary>
+        /// Reads the domain membership of the specified computer (null for the local computer) from its LSA.
+        /// For the local computer this is a local query: it does not contact a domain controller.
+        /// </summary>
+        public static NetAPIResult<NetAPIStructs.DsRolePrimaryDomainInfoBasic> DsRoleGetPrimaryDomainInformation(
+            string serverName)
+        {
+            var result = DsRoleGetPrimaryDomainInformation(serverName, DsRolePrimaryDomainInfoBasicLevel,
+                out var buffer);
+            try
+            {
+                if (result != NetAPIEnums.NetAPIStatus.Success) return result;
+                if (buffer == IntPtr.Zero) return "DsRoleGetPrimaryDomainInformation returned no data";
+                // PtrToStructure copies the strings, so the native buffer can be freed afterwards.
+                return Marshal.PtrToStructure<NetAPIStructs.DsRolePrimaryDomainInfoBasic>(buffer);
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero) DsRoleFreeMemory(buffer);
+            }
+        }
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern NetAPIEnums.NetAPIStatus DsRoleGetPrimaryDomainInformation(
+            string serverName,
+            int infoLevel,
+            out IntPtr buffer);
+
+        // Buffers returned by DsRoleGetPrimaryDomainInformation must be freed with DsRoleFreeMemory.
+        [DllImport("netapi32.dll")]
+        private static extern void DsRoleFreeMemory(IntPtr buffer);
+
         [DllImport("Netapi32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         private static extern NetAPIEnums.NetAPIStatus DsGetDcName
         (

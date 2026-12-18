@@ -97,7 +97,8 @@ namespace SharpHoundCommonLib {
         /// <c>CN=Partitions</c> in the configuration naming context, the same objects .NET's
         /// <c>Forest.Domains</c> reads. CrossRefs without a <c>dnsRoot</c> are skipped.
         /// </summary>
-        /// <param name="domain">Any domain in the forest; null uses the configured target or discovery hint.</param>
+        /// <param name="domain">Any domain in the forest. Required: a null or blank name yields one failed result.
+        /// To start from the current domain, pass the name from <see cref="GetDomain(out LdapDomainInfo)"/>.</param>
         /// <param name="cancellationToken">A cancellation token for the query.</param>
         /// <returns>One successful result per domain name. A query failure yields one failed result and ends enumeration.</returns>
         IAsyncEnumerable<Result<string>> GetForestDomains(string domain, CancellationToken cancellationToken = new());
