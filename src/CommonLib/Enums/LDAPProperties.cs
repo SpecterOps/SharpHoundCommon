@@ -14,6 +14,7 @@
         public const string TrustDirection = "trustdirection";
         public const string TrustAttributes = "trustattributes";
         public const string TrustType = "trusttype";
+        public const string TrustPartner = "trustpartner";
         public const string CanonicalName = "cn";
         public const string GPCFileSYSPath = "gpcfilesyspath";
         public const string Description = "description";
@@ -83,6 +84,7 @@
         public const string SchemaNamingContext = "schemanamingcontext";
         public const string NetbiosName = "netbiosName";
         public const string DnsRoot = "dnsroot";
+        public const string SystemFlags = "systemflags";
         public const string ServerName = "servername";
         public const string OU = "ou";
         public const string ProfilePath = "profilepath";

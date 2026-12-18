@@ -1,10 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.DirectoryServices.ActiveDirectory;
 using System.DirectoryServices.Protocols;
 using System.Linq;
-using System.Net;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,10 +21,10 @@ namespace SharpHoundCommonLib {
     internal class LdapConnectionPool : IDisposable {
         private readonly ConcurrentBag<LdapConnectionWrapper> _connections;
         private readonly ConcurrentBag<LdapConnectionWrapper> _globalCatalogConnection;
-        private readonly SemaphoreSlim _semaphore = null;
         private readonly string _identifier;
         private readonly string _poolIdentifier;
         private readonly LdapConfig _ldapConfig;
+        private readonly LdapDomainResolver _domainResolver;
         private readonly ILogger _log;
         private readonly IPortScanner _portScanner;
         private readonly NativeMethods _nativeMethods;
@@ -44,24 +42,18 @@ namespace SharpHoundCommonLib {
         private readonly IMetricRouter _metric;
 
         // Tracks domains we know we've determined we shouldn't try to connect to
-        private static readonly ConcurrentHashSet _excludedDomains = new();
+        private static readonly ConcurrentHashSet ExcludedDomains = new();
 
         public LdapConnectionPool(string identifier, string poolIdentifier, LdapConfig config,
-            IPortScanner scanner = null, NativeMethods nativeMethods = null, ILogger log = null, IMetricRouter metric = null) {
-            _connections = new ConcurrentBag<LdapConnectionWrapper>();
-            _globalCatalogConnection = new ConcurrentBag<LdapConnectionWrapper>();
-            //TODO: Re-enable this once we track down the semaphore deadlock
-            // if (config.MaxConcurrentQueries > 0) {
-            //     _semaphore = new SemaphoreSlim(config.MaxConcurrentQueries, config.MaxConcurrentQueries);    
-            // } else {
-            //     //If MaxConcurrentQueries is 0, we'll just disable the semaphore entirely
-            //     _semaphore = null;
-            // }
-
+            IPortScanner scanner = null, NativeMethods nativeMethods = null, ILogger log = null, IMetricRouter metric = null,
+            LdapDomainResolver domainResolver = null) {
+            _connections = [];
+            _globalCatalogConnection = [];
             _identifier = identifier;
             _poolIdentifier = poolIdentifier;
             _ldapConfig = config;
             _log = log ?? Logging.LogProvider.CreateLogger("LdapConnectionPool");
+            _domainResolver = domainResolver ?? new LdapDomainResolver(config, _log);
             _metric = metric ?? Metrics.Factory.CreateMetricRouter();
             _portScanner = scanner ?? new PortScanner();
             _nativeMethods = nativeMethods ?? new NativeMethods();
@@ -103,30 +95,28 @@ namespace SharpHoundCommonLib {
 
             var queryRetryCount = 0;
             var busyRetryCount = 0;
-            LdapResult<IDirectoryObject> tempResult = null;
+            LdapResult<IDirectoryObject> errorResult = null;
             var querySuccess = false;
             SearchResponse response = null;
-            while (!cancellationToken.IsCancellationRequested) {
-                //Grab our semaphore here to take one of our query slots
-                if (_semaphore != null) {
-                    _log.LogTrace("Query entering semaphore with {Count} remaining for query {Info}",
-                        _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                    await _semaphore.WaitAsync(cancellationToken);
-                    _log.LogTrace("Query entered semaphore with {Count} remaining for query {Info}",
-                        _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                }
 
+            /*
+             * Retry loop structure:
+             *   queryRetryCount — tracks connection-level failures (null response, ServerDown). On ServerDown,
+             *     an inner retry loop attempts to establish a new connection before the outer loop continues.
+             *   busyRetryCount — tracks server-busy/timeout conditions. The same connection is reused after
+             *     an exponential backoff delay, since the server is expected to become available again.
+             */
+            while (!cancellationToken.IsCancellationRequested) {
                 try {
                     _log.LogTrace("Sending ldap request - {Info}", queryParameters.GetQueryInfo());
                     response = await SendRequestWithTimeout(connectionWrapper.Connection, searchRequest, _queryAdaptiveTimeout);
 
                     if (response != null) {
                         querySuccess = true;
-                    }
-                    else if (queryRetryCount == MaxRetries) {
+                    } else if (queryRetryCount == MaxRetries) {
                         _metric.Observe(LdapMetricDefinitions.FailedRequests, 1, 
                             new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                        tempResult =
+                        errorResult =
                             LdapResult<IDirectoryObject>.Fail($"Failed to get a response after {MaxRetries} attempts",
                                 queryParameters);
                     }
@@ -153,8 +143,10 @@ namespace SharpHoundCommonLib {
                     queryRetryCount++;
                     _log.LogDebug("Query - Attempting to recover from ServerDown for query {Info} (Attempt {Count})",
                         queryParameters.GetQueryInfo(), queryRetryCount);
+                    //Call ReleaseConnection with faulted = true
                     ReleaseConnection(connectionWrapper, true);
 
+                    //Try MaxRetries times to get a new connection
                     for (var retryCount = 0; retryCount < MaxRetries; retryCount++) {
                         var backoffDelay = GetNextBackoff(retryCount);
                         await Task.Delay(backoffDelay, cancellationToken);
@@ -168,13 +160,14 @@ namespace SharpHoundCommonLib {
                             break;
                         }
 
-                        //If we hit our max retries for making a new connection, set tempResult so we can yield it after this logic
+                        //If we hit our max retries for making a new connection, set errorResult so we can yield it after this logic
                         if (retryCount == MaxRetries - 1) {
                             _log.LogError("Query - Failed to get a new connection after ServerDown.\n{Info}",
                                 queryParameters.GetQueryInfo());
-                            tempResult =
+                            errorResult =
                                 LdapResult<IDirectoryObject>.Fail(
-                                    "Query - Failed to get a new connection after ServerDown.", queryParameters);
+                                    "Query - Failed to get a new connection after ServerDown.", queryParameters,
+                                    le.ErrorCode);
                         }
                     }
                 }
@@ -209,9 +202,9 @@ namespace SharpHoundCommonLib {
                      */
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                    tempResult = LdapResult<IDirectoryObject>.Fail(
+                    errorResult = LdapResult<IDirectoryObject>.Fail(
                         $"Query - Caught unrecoverable ldap exception: {le.Message} (ServerMessage: {le.ServerErrorMessage}) (ErrorCode: {le.ErrorCode})",
-                        queryParameters);
+                        queryParameters, le.ErrorCode);
                 }
                 catch (Exception e) {
                     /*
@@ -219,31 +212,21 @@ namespace SharpHoundCommonLib {
                      */
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                    tempResult =
+                    errorResult =
                         LdapResult<IDirectoryObject>.Fail($"Query - Caught unrecoverable exception: {e.Message}",
                             queryParameters);
                 }
-                finally {
-                    // Always release our semaphore to prevent deadlocks
-                    if (_semaphore != null) {
-                        _log.LogTrace("Query releasing semaphore with {Count} remaining for query {Info}",
-                            _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                        _semaphore.Release();
-                        _log.LogTrace("Query released semaphore with {Count} remaining for query {Info}",
-                            _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                    }
-                }
 
-                //If we have a tempResult set it means we hit an error we couldn't recover from, so yield that result and then break out of the function
-                if (tempResult != null) {
-                    if (tempResult.ErrorCode == (int)LdapErrorCodes.ServerDown) {
+                //If we have a errorResult set it means we hit an error we couldn't recover from, so yield that result and then break out of the function
+                if (errorResult != null) {
+                    if (errorResult.ErrorCode == (int)LdapErrorCodes.ServerDown) {
                         ReleaseConnection(connectionWrapper, true);
                     }
                     else {
                         ReleaseConnection(connectionWrapper);
                     }
 
-                    yield return tempResult;
+                    yield return errorResult;
                     yield break;
                 }
 
@@ -283,17 +266,20 @@ namespace SharpHoundCommonLib {
             PageResultResponseControl pageResponse = null;
             var busyRetryCount = 0;
             var queryRetryCount = 0;
-            LdapResult<IDirectoryObject> tempResult = null;
+            
+            LdapResult<IDirectoryObject> errorResult = null;
 
+            /*
+             * Retry loop structure:
+             *   queryRetryCount — tracks connection-level failures (null response, ServerDown). On ServerDown,
+             *     an inner retry loop attempts to establish a new connection to the same server before the
+             *     outer loop continues. Same-server reconnection is required because the LDAP server holds
+             *     paging state (the cookie) per-connection; switching servers would invalidate that state.
+             *   busyRetryCount — tracks server-busy/timeout conditions. The same connection is reused after
+             *     an exponential backoff delay, since the server is expected to become available again.
+             *     This counter resets to 0 after each successful page to give every page a fresh budget.
+             */
             while (!cancellationToken.IsCancellationRequested) {
-                if (_semaphore != null) {
-                    _log.LogTrace("PagedQuery entering semaphore with {Count} remaining for query {Info}",
-                        _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                    await _semaphore.WaitAsync(cancellationToken);
-                    _log.LogTrace("PagedQuery entered semaphore with {Count} remaining for query {Info}",
-                        _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                }
-
                 SearchResponse response = null;
                 try {
                     _log.LogTrace("Sending paged ldap request - {Info}", queryParameters.GetQueryInfo());
@@ -301,12 +287,10 @@ namespace SharpHoundCommonLib {
                     if (response != null) {
                         pageResponse = (PageResultResponseControl)response.Controls
                             .Where(x => x is PageResultResponseControl).DefaultIfEmpty(null).FirstOrDefault();
-                        queryRetryCount = 0;
-                    }
-                    else if (queryRetryCount == MaxRetries) {
+                    } else if (queryRetryCount == MaxRetries) {
                         _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                             new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                        tempResult = LdapResult<IDirectoryObject>.Fail(
+                        errorResult = LdapResult<IDirectoryObject>.Fail(
                             $"PagedQuery - Failed to get a response after {MaxRetries} attempts",
                             queryParameters);
                     }
@@ -316,20 +300,21 @@ namespace SharpHoundCommonLib {
                         queryRetryCount++;
                     }
                 }
-                catch (LdapException le) when (le.ErrorCode == (int)LdapErrorCodes.ServerDown) {
+                catch (LdapException le) when (le.ErrorCode == (int)LdapErrorCodes.ServerDown && queryRetryCount < MaxRetries) {
                     /*
                      * A ServerDown exception indicates that our connection is no longer valid for one of many reasons.
-                     * We'll want to release our connection back to the pool, but dispose it. We need a new connection,
-                     * and because this is not a paged query, we can get this connection from anywhere.
+                     * We'll want to release our connection back to the pool, but dispose it. We need a new connection.
                      *
-                     * We use queryRetryCount here to prevent an infinite retry loop from occurring
+                     * Unlike non-paged queries, paged queries MUST reconnect to the same server because the server
+                     * maintains paging state (the cookie) per-connection. Connecting to a different server would
+                     * invalidate the cookie and the query would have to restart from scratch.
                      *
-                     * Release our connection in a faulted state since the connection is defunct.
-                     * Paged queries require a connection to be made to the same server which we started the paged query on
+                     * We use queryRetryCount here to prevent an infinite retry loop from occurring.
                      */
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
                     if (serverName == null) {
+                        // Because we MUST connect back to the original server, if we don't have the server to connect too, we just have to exit out here
                         _log.LogError(
                             "PagedQuery - Received server down exception without a known servername. Unable to generate new connection\n{Info}",
                             queryParameters.GetQueryInfo());
@@ -337,6 +322,7 @@ namespace SharpHoundCommonLib {
                         yield break;
                     }
 
+                    queryRetryCount++;
                     _log.LogDebug(
                         "PagedQuery - Attempting to recover from ServerDown for query {Info} (Attempt {Count})",
                         queryParameters.GetQueryInfo(), queryRetryCount);
@@ -357,8 +343,9 @@ namespace SharpHoundCommonLib {
                         if (retryCount == MaxRetries - 1) {
                             _log.LogError("PagedQuery - Failed to get a new connection after ServerDown.\n{Info}",
                                 queryParameters.GetQueryInfo());
-                            tempResult =
-                                LdapResult<IDirectoryObject>.Fail("Failed to get a new connection after serverdown",
+                            errorResult =
+                                LdapResult<IDirectoryObject>.Fail(
+                                    "PagedQuery - Failed to get a new connection after ServerDown.",
                                     queryParameters, le.ErrorCode);
                         }
                     }
@@ -391,36 +378,27 @@ namespace SharpHoundCommonLib {
                 catch (LdapException le) {
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                    tempResult = LdapResult<IDirectoryObject>.Fail(
+                    errorResult = LdapResult<IDirectoryObject>.Fail(
                         $"PagedQuery - Caught unrecoverable ldap exception: {le.Message} (ServerMessage: {le.ServerErrorMessage}) (ErrorCode: {le.ErrorCode})",
                         queryParameters, le.ErrorCode);
                 }
                 catch (Exception e) {
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                    tempResult =
+                    errorResult =
                         LdapResult<IDirectoryObject>.Fail($"PagedQuery - Caught unrecoverable exception: {e.Message}",
                             queryParameters);
                 }
-                finally {
-                    if (_semaphore != null) {
-                        _log.LogTrace("PagedQuery releasing semaphore with {Count} remaining for query {Info}",
-                            _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                        _semaphore.Release();
-                        _log.LogTrace("PagedQuery released semaphore with {Count} remaining for query {Info}",
-                            _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                    }
-                }
 
-                if (tempResult != null) {
-                    if (tempResult.ErrorCode == (int)LdapErrorCodes.ServerDown) {
+                if (errorResult != null) {
+                    if (errorResult.ErrorCode == (int)LdapErrorCodes.ServerDown) {
                         ReleaseConnection(connectionWrapper, true);
                     }
                     else {
                         ReleaseConnection(connectionWrapper);
                     }
 
-                    yield return tempResult;
+                    yield return errorResult;
                     yield break;
                 }
 
@@ -433,6 +411,10 @@ namespace SharpHoundCommonLib {
                 if (response == null || pageResponse == null) {
                     continue;
                 }
+
+                // Reset busy and query retry count after a successfully delivered page so each page starts with a fresh budget
+                busyRetryCount = 0;
+                queryRetryCount = 0;
 
                 foreach (SearchResultEntry entry in response.Entries) {
                     if (cancellationToken.IsCancellationRequested) {
@@ -521,22 +503,86 @@ namespace SharpHoundCommonLib {
             var queryRetryCount = 0;
             var busyRetryCount = 0;
 
-            LdapResult<string> tempResult = null;
+            LdapResult<string> errorResult = null;
 
+            /*
+             * Retry loop structure:
+             *   queryRetryCount — tracks connection-level failures (null response, ServerDown). On ServerDown,
+             *     an inner retry loop attempts to establish a new connection before the outer loop continues.
+             *     This counter resets to 0 after each successful range chunk to give subsequent chunks a fresh budget.
+             *   busyRetryCount — tracks server-busy/timeout conditions. The same connection is reused after
+             *     an exponential backoff delay, since the server is expected to become available again.
+             *     This counter resets to 0 after each successful range chunk to give subsequent chunks a fresh budget.
+             */
             while (!cancellationToken.IsCancellationRequested) {
                 SearchResponse response = null;
-                if (_semaphore != null) {
-                    _log.LogTrace("RangedRetrieval entering semaphore with {Count} remaining for query {Info}",
-                        _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                    await _semaphore.WaitAsync(cancellationToken);
-                    _log.LogTrace("RangedRetrieval entered semaphore with {Count} remaining for query {Info}",
-                        _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                }
 
                 try {
                     response = await SendRequestWithTimeout(connectionWrapper.Connection, searchRequest, _rangedRetrievalAdaptiveTimeout);
+                    if (response != null) {
+                        // Reset retry counters on a successful response so the next range chunk starts with a fresh budget
+                        queryRetryCount = 0;
+                        busyRetryCount = 0;
+                    }
+                    else if (queryRetryCount == MaxRetries) {
+                        errorResult = LdapResult<string>.Fail(
+                            $"RangedRetrieval - Failed to get a response after {MaxRetries} attempts",
+                            queryParameters);
+                    }
+                    else {
+                        _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
+                            new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
+                        queryRetryCount++;
+                    }
+                }
+                catch (LdapException le) when (le.ErrorCode == (int)LdapErrorCodes.ServerDown &&
+                                                 queryRetryCount < MaxRetries) {
+                    /*
+                     * A ServerDown exception indicates that our connection is no longer valid for one of many reasons.
+                     * We'll want to release our connection back to the pool, but dispose it. We need a new connection,
+                     * and because ranged retrieval does not use paging state, we can connect to any server in the domain.
+                     *
+                     * We use queryRetryCount here to prevent an infinite retry loop from occurring.
+                     */
+                    _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
+                        new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
+                    queryRetryCount++;
+                    _log.LogDebug(
+                        "RangedRetrieval - Attempting to recover from ServerDown for query {Info} (Attempt {Count})",
+                        queryParameters.GetQueryInfo(), queryRetryCount);
+                    //Call ReleaseConnection with faulted = true
+                    ReleaseConnection(connectionWrapper, true);
+                    
+                    for (var retryCount = 0; retryCount < MaxRetries; retryCount++) {
+                        var backoffDelay = GetNextBackoff(retryCount);
+                        await Task.Delay(backoffDelay, cancellationToken);
+                        var (success, newConnectionWrapper, message) =
+                            await GetLdapConnection(false);
+                        if (success) {
+                            _log.LogDebug(
+                                "RangedRetrieval - Recovered from ServerDown successfully, connection made to {NewServer}",
+                                newConnectionWrapper.GetServer());
+                            connectionWrapper = newConnectionWrapper;
+                            break;
+                        }
+
+                        //If we hit our max retries for making a new connection, set tempResult so we can yield it after this logic
+                        if (retryCount == MaxRetries - 1) {
+                            _log.LogError(
+                                "RangedRetrieval - Failed to get a new connection after ServerDown for path {Path}",
+                                distinguishedName);
+                            errorResult =
+                                LdapResult<string>.Fail(
+                                    "RangedRetrieval - Failed to get a new connection after ServerDown.",
+                                    queryParameters, le.ErrorCode);
+                        }
+                    }
                 }
                 catch (LdapException le) when (le.ErrorCode == (int)ResultCode.Busy && busyRetryCount < MaxRetries) {
+                    /*
+                     * If we get a busy error, we want to do an exponential backoff, but maintain the current connection.
+                     * The expectation is that given enough time, the server should stop being busy and service our query appropriately.
+                     */
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
                     busyRetryCount++;
@@ -557,78 +603,47 @@ namespace SharpHoundCommonLib {
                     var backoffDelay = GetNextBackoff(busyRetryCount);
                     await Task.Delay(backoffDelay, cancellationToken);
                 }
-                catch (LdapException le) when (le.ErrorCode == (int)LdapErrorCodes.ServerDown &&
-                                                 queryRetryCount < MaxRetries) {
-                    _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
-                        new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                    queryRetryCount++;
-                    _log.LogDebug(
-                        "RangedRetrieval - Attempting to recover from ServerDown for query {Info} (Attempt {Count})",
-                        queryParameters.GetQueryInfo(), queryRetryCount);
-                    ReleaseConnection(connectionWrapper, true);
-                    for (var retryCount = 0; retryCount < MaxRetries; retryCount++) {
-                        var backoffDelay = GetNextBackoff(retryCount);
-                        await Task.Delay(backoffDelay, cancellationToken);
-                        var (success, newConnectionWrapper, message) =
-                            await GetLdapConnection(false);
-                        if (success) {
-                            _log.LogDebug(
-                                "RangedRetrieval - Recovered from ServerDown successfully, connection made to {NewServer}",
-                                newConnectionWrapper.GetServer());
-                            connectionWrapper = newConnectionWrapper;
-                            break;
-                        }
-
-                        //If we hit our max retries for making a new connection, set tempResult so we can yield it after this logic
-                        if (retryCount == MaxRetries - 1) {
-                            _log.LogError(
-                                "RangedRetrieval - Failed to get a new connection after ServerDown for path {Path}",
-                                distinguishedName);
-                            tempResult =
-                                LdapResult<string>.Fail(
-                                    "RangedRetrieval - Failed to get a new connection after ServerDown.",
-                                    queryParameters, le.ErrorCode);
-                        }
-                    }
-                }
                 catch (LdapException le) {
+                    /*
+                     * This is our fallback catch. If our retry counts have been exhausted this will trigger and break us out of our loop
+                     */
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                    tempResult = LdapResult<string>.Fail(
-                        $"Caught unrecoverable ldap exception: {le.Message} (ServerMessage: {le.ServerErrorMessage}) (ErrorCode: {le.ErrorCode})",
+                    errorResult = LdapResult<string>.Fail(
+                        $"RangedRetrieval - Caught unrecoverable ldap exception: {le.Message} (ServerMessage: {le.ServerErrorMessage}) (ErrorCode: {le.ErrorCode})",
                         queryParameters, le.ErrorCode);
                 }
                 catch (Exception e) {
+                    /*
+                     * Generic exception handling for unforeseen circumstances
+                     */
                     _metric.Observe(LdapMetricDefinitions.FailedRequests, 1,
                         new LabelValues([nameof(LdapConnectionPool), _poolIdentifier]));
-                    tempResult =
-                        LdapResult<string>.Fail($"Caught unrecoverable exception: {e.Message}", queryParameters);
-                }
-                finally {
-                    if (_semaphore != null) {
-                        _log.LogTrace("RangedRetrieval releasing semaphore with {Count} remaining for query {Info}",
-                            _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                        _semaphore.Release();
-                        _log.LogTrace("RangedRetrieval released semaphore with {Count} remaining for query {Info}",
-                            _semaphore.CurrentCount, queryParameters.GetQueryInfo());
-                    }
+                    errorResult =
+                        LdapResult<string>.Fail($"RangedRetrieval - Caught unrecoverable exception: {e.Message}", queryParameters);
                 }
 
-                //If we have a tempResult set it means we hit an error we couldn't recover from, so yield that result and then break out of the function
+                //If we have a errorResult set it means we hit an error we couldn't recover from, so yield that result and then break out of the function
                 //We handle connection release in the relevant exception blocks
-                if (tempResult != null) {
-                    if (tempResult.ErrorCode == (int)LdapErrorCodes.ServerDown) {
+                if (errorResult != null) {
+                    if (errorResult.ErrorCode == (int)LdapErrorCodes.ServerDown) {
                         ReleaseConnection(connectionWrapper, true);
                     }
                     else {
                         ReleaseConnection(connectionWrapper);
                     }
 
-                    yield return tempResult;
+                    yield return errorResult;
                     yield break;
                 }
+                
+                if (response == null) {
+                    // response is null when queryRetryCount has been incremented but MaxRetries not yet reached;
+                    // the outer while loop will retry automatically
+                    continue;
+                }
 
-                if (response?.Entries.Count == 1) {
+                if (response.Entries.Count == 1) {
                     var entry = response.Entries[0];
                     //We dont know the name of our attribute, but there should only be one, so we're safe to just use a loop here
                     foreach (string attr in entry.Attributes.AttributeNames) {
@@ -678,25 +693,20 @@ namespace SharpHoundCommonLib {
                 basePath = queryParameters.SearchBase;
             }
             else if (!connectionWrapper.GetSearchBase(queryParameters.NamingContext, out basePath)) {
-                string tempPath;
-                if (CallDsGetDcName(queryParameters.DomainName, out var info) && info != null) {
-                    tempPath = Helpers.DomainNameToDistinguishedName(info.Value.DomainName);
-                    connectionWrapper.SaveContext(queryParameters.NamingContext, basePath);
+                // Native discovery supplies a default domain DN. Configuration and schema
+                // contexts must come from the server's advertised naming contexts.
+                if (queryParameters.NamingContext == NamingContext.Default &&
+                    CallDsGetDcName(queryParameters.DomainName, out var info) && info != null) {
+                    basePath = Helpers.DomainNameToDistinguishedName(info.Value.DomainName);
                 }
-                else if (LdapUtils.GetDomain(queryParameters.DomainName, _ldapConfig, out var domainObject)) {
-                    tempPath = Helpers.DomainNameToDistinguishedName(domainObject.Name);
+                else if (_domainResolver.TryResolveWithFallback(queryParameters.DomainName, out var domainObject, out _)) {
+                    basePath = domainObject.GetNamingContext(queryParameters.NamingContext);
                 }
                 else {
                     return (false, null);
                 }
 
-                basePath = queryParameters.NamingContext switch {
-                    NamingContext.Configuration => $"CN=Configuration,{tempPath}",
-                    NamingContext.Schema => $"CN=Schema,CN=Configuration,{tempPath}",
-                    NamingContext.Default => tempPath,
-                    _ => throw new ArgumentOutOfRangeException()
-                };
-
+                if (string.IsNullOrWhiteSpace(basePath)) return (false, null);
                 connectionWrapper.SaveContext(queryParameters.NamingContext, basePath);
             }
 
@@ -741,7 +751,7 @@ namespace SharpHoundCommonLib {
 
         public async Task<(bool Success, LdapConnectionWrapper ConnectionWrapper, string Message)>
             GetConnectionAsync() {
-            if (_excludedDomains.Contains(_identifier)) {
+            if (ExcludedDomains.Contains(_identifier)) {
                 return (false, null, $"Identifier {_identifier} excluded for connection attempt");
             }
 
@@ -775,14 +785,13 @@ namespace SharpHoundCommonLib {
 
         public async Task<(bool Success, LdapConnectionWrapper ConnectionWrapper, string Message)>
             GetGlobalCatalogConnectionAsync() {
-            if (_excludedDomains.Contains(_identifier)) {
+            if (ExcludedDomains.Contains(_identifier)) {
                 return (false, null, $"Identifier {_identifier} excluded for connection attempt");
             }
 
             if (!_globalCatalogConnection.TryTake(out var connectionWrapper)) {
                 var (success, connection, message) = await CreateNewConnection(true);
                 if (!success) {
-                    //If we didn't get a connection, immediately release the semaphore so we don't have hanging ones
                     return (false, null, message);
                 }
 
@@ -802,13 +811,17 @@ namespace SharpHoundCommonLib {
                 }
             }
             else {
-                connectionWrapper.Connection.Dispose();
+                connectionWrapper.Connection?.Dispose();
             }
         }
 
         public void Dispose() {
             while (_connections.TryTake(out var wrapper)) {
-                wrapper.Connection.Dispose();
+                wrapper.Connection?.Dispose();
+            }
+            
+            while (_globalCatalogConnection.TryTake(out var wrapper)) {
+                wrapper.Connection?.Dispose();
             }
         }
 
@@ -856,12 +869,12 @@ namespace SharpHoundCommonLib {
                     }
                 }
 
-                if (!LdapUtils.GetDomain(_identifier, _ldapConfig, out var domainObject) || domainObject?.Name == null) {
+                if (!_domainResolver.TryResolveWithFallback(_identifier, out var domainObject, out _) || domainObject?.Name == null) {
                     //If we don't get a result here, we effectively have no other ways to resolve this domain, so we'll just have to exit out
                     _log.LogDebug(
                         "Could not get domain object from GetDomain, unable to create ldap connection for domain {Domain}",
                         _identifier);
-                    _excludedDomains.Add(_identifier);
+                    ExcludedDomains.Add(_identifier);
                     return (false, null, "Unable to get domain object for further strategies");
                 }
 
@@ -875,32 +888,24 @@ namespace SharpHoundCommonLib {
                     return (true, connectionWrapper4, "");
                 }
 
-                var primaryDomainController = domainObject.PdcRoleOwner.Name;
-                var portConnectionResult =
-                    await CreateLDAPConnectionWithPortCheck(primaryDomainController, globalCatalog);
-                if (portConnectionResult.success) {
-                    _log.LogDebug(
-                        "Successfully created ldap connection for domain: {Domain} using strategy 5 with to pdc {Server}",
-                        _identifier, primaryDomainController);
-                    return (true, portConnectionResult.connection, "");
-                }
-
-                // Blocking External Call - Possible on domainObject.DomainControllers as it calls DsGetDcNameWrapper
-                foreach (DomainController dc in domainObject.DomainControllers) {
-                    portConnectionResult =
-                        await CreateLDAPConnectionWithPortCheck(dc.Name, globalCatalog);
-                    if (portConnectionResult.success) {
+                // Try the PDC first, then the remaining controller metadata. Missing hostnames
+                // are optional metadata and must not become connection targets.
+                var controllerNames = new[] { domainObject.PdcRoleOwnerName }.Concat(domainObject.DomainControllerNames);
+                foreach (var hostname in controllerNames) {
+                    if (string.IsNullOrWhiteSpace(hostname)) continue;
+                    var result = await CreateLDAPConnectionWithPortCheck(hostname, globalCatalog);
+                    if (result.success) {
                         _log.LogDebug(
-                            "Successfully created ldap connection for domain: {Domain} using strategy 6 with to pdc {Server}",
-                            _identifier, primaryDomainController);
-                        return (true, portConnectionResult.connection, "");
+                            "Successfully created ldap connection for domain: {Domain} using controller metadata to server {Server}",
+                            _identifier, hostname);
+                        return (true, result.connection, "");
                     }
                 }
             }
             catch (Exception e) {
                 _log.LogInformation(e, "We will not be able to connect to domain {Domain} by any strategy, leaving it.",
                     _identifier);
-                _excludedDomains.Add(_identifier);
+                ExcludedDomains.Add(_identifier);
             }
 
             return (false, null, "All attempted connections failed");
@@ -954,36 +959,7 @@ namespace SharpHoundCommonLib {
         private LdapConnection CreateBaseConnection(string directoryIdentifier, bool ssl,
             bool globalCatalog) {
             _log.LogDebug("Creating connection for identifier {Identifier}", directoryIdentifier);
-            var port = globalCatalog ? _ldapConfig.GetGCPort(ssl) : _ldapConfig.GetPort(ssl);
-            var identifier = new LdapDirectoryIdentifier(directoryIdentifier, port, false, false);
-            var connection = new LdapConnection(identifier) { Timeout = new TimeSpan(0, 0, 5, 0) };
-
-            //These options are important!
-            connection.SessionOptions.ProtocolVersion = 3;
-            //Referral chasing does not work with paged searches 
-            connection.SessionOptions.ReferralChasing = ReferralChasingOptions.None;
-            if (ssl) connection.SessionOptions.SecureSocketLayer = true;
-
-            if (_ldapConfig.DisableSigning || ssl) {
-                connection.SessionOptions.Signing = false;
-                connection.SessionOptions.Sealing = false;
-            }
-            else {
-                connection.SessionOptions.Signing = true;
-                connection.SessionOptions.Sealing = true;
-            }
-
-            if (_ldapConfig.DisableCertVerification)
-                connection.SessionOptions.VerifyServerCertificate = (_, _) => true;
-
-            if (_ldapConfig.Username != null) {
-                var cred = new NetworkCredential(_ldapConfig.Username, _ldapConfig.Password);
-                connection.Credential = cred;
-            }
-
-            connection.AuthType = _ldapConfig.AuthType;
-
-            return connection;
+            return LdapConnectionFactory.Create(_ldapConfig, directoryIdentifier, ssl, globalCatalog);
         }
 
         /// <summary>
@@ -1079,7 +1055,7 @@ namespace SharpHoundCommonLib {
             else {
                 if (await _portScanner.CheckPort(target, _ldapConfig.GetPort(true)) || (!_ldapConfig.ForceSSL &&
                         await _portScanner.CheckPort(target, _ldapConfig.GetPort(false))))
-                    return await CreateLdapConnection(target, true);
+                    return await CreateLdapConnection(target, false);
             }
 
             return (false, null);
