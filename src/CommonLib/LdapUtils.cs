@@ -350,6 +350,12 @@ namespace SharpHoundCommonLib {
 
         public virtual IAsyncEnumerable<Result<string>> GetForestDomains(string domain,
             CancellationToken cancellationToken = new()) {
+            // The connection pool is selected by domain name, so a name is required.
+            if (string.IsNullOrWhiteSpace(domain)) {
+                return new[] { Result<string>.Fail("A domain name is required to enumerate forest domains") }
+                    .ToAsyncEnumerable();
+            }
+
             return ReadForestDomains(PagedQuery(CreateForestDomainsQuery(domain), cancellationToken), _log);
         }
 
@@ -539,6 +545,8 @@ namespace SharpHoundCommonLib {
         /// Resolves plain domain metadata using configured LDAP settings. A null or blank name
         /// selects the configured target or discovery hint. Successful results from either enabled path are cached.
         /// Failed metadata reads are retried on a later call after 30 seconds; earlier results remain unchanged.
+        /// A failed resolution is also remembered for 30 seconds, so repeated lookups of an unreachable domain
+        /// return false without reconnecting. <see cref="SetLdapConfig"/> and <see cref="ResetUtils"/> clear both.
         /// </summary>
         public bool GetDomain(string domainName, out LdapDomainInfo domain) {
             domainName = string.IsNullOrWhiteSpace(domainName) ? null : domainName.Trim();
@@ -549,8 +557,18 @@ namespace SharpHoundCommonLib {
             // Serialize both initial resolution and refresh for this requested domain.
             lock (entry) {
                 if (entry.Metadata == null) {
+                    // A recent failure is not retried until the backoff expires.
+                    if (_utcNow() < entry.RetryAfter) {
+                        domain = null;
+                        return false;
+                    }
+
                     if (!entry.Resolver.TryResolveWithFallback(domainName, out domain, out _,
-                            out var metadata)) return false;
+                            out var metadata)) {
+                        entry.RetryAfter = _utcNow().Add(MetadataRetryInterval);
+                        return false;
+                    }
+
                     entry.Metadata = metadata;
                     entry.RetryAfter = _utcNow().Add(MetadataRetryInterval);
                 }

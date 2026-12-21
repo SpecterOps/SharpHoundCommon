@@ -42,6 +42,19 @@ public class LdapForestDomainsTests {
         Assert.False(query.GlobalCatalog);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task GetForestDomains_RequiresDomainName(string domain) {
+        using var utils = new LdapUtils();
+
+        var result = Assert.Single(await utils.GetForestDomains(domain).ToListAsync());
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("domain name is required", result.Error);
+    }
+
     [Fact]
     public async Task ReadForestDomains_ReturnsDnsRootOfEachCrossRef() {
         var results = await LdapUtils.ReadForestDomains(new[] {
