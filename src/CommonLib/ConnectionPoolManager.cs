@@ -16,11 +16,24 @@ namespace SharpHoundCommonLib {
         private readonly LdapConfig _ldapConfig;
         private readonly string[] _translateNames = { "Administrator", "admin" };
         private readonly ConcurrentDictionary<string, string> _resolvedIdentifiers = new(StringComparer.OrdinalIgnoreCase);
+        // Identifiers whose SID lookup failed, with the time a new lookup may be attempted. Every pool lookup
+        // resolves its identifier, so without this an unreachable domain repeats the whole lookup chain each time.
+        private readonly ConcurrentDictionary<string, DateTime> _failedIdentifiers = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan FailedIdentifierRetryInterval = TimeSpan.FromSeconds(30);
+        private readonly Func<DateTime> _utcNow;
+        private readonly Func<string, (bool Success, string Sid)> _lookupDomainSid;
         private readonly ILogger _log;
         private readonly IPortScanner _portScanner;
 
-        public ConnectionPoolManager(LdapConfig config, ILogger log = null, IPortScanner scanner = null) {
+        public ConnectionPoolManager(LdapConfig config, ILogger log = null, IPortScanner scanner = null) :
+            this(config, log, scanner, null, null) { }
+
+        // Test seam: supplies the clock and the domain SID lookup.
+        internal ConnectionPoolManager(LdapConfig config, ILogger log, IPortScanner scanner,
+            Func<DateTime> utcNow, Func<string, (bool Success, string Sid)> lookupDomainSid) {
             _ldapConfig = config;
+            _utcNow = utcNow ?? (() => DateTime.UtcNow);
+            _lookupDomainSid = lookupDomainSid ?? GetDomainSidFromDomainName;
             _log = log ?? Logging.LogProvider.CreateLogger("ConnectionPoolManager");
             _portScanner = scanner ?? new PortScanner();
         }
@@ -83,11 +96,8 @@ namespace SharpHoundCommonLib {
             }
 
             var resolved = ResolveIdentifier(identifier);
-            if (!_pools.TryGetValue(resolved, out var pool)) {
-                pool = new LdapConnectionPool(identifier, resolved, _ldapConfig, scanner: _portScanner);
-                _pools.TryAdd(resolved, pool);
-            }
-
+            var pool = _pools.GetOrAdd(resolved, _ => new LdapConnectionPool(identifier, resolved, _ldapConfig, scanner: _portScanner));
+            
             return (true, pool);
         }
 
@@ -121,17 +131,24 @@ namespace SharpHoundCommonLib {
             return await pool.GetConnectionForSpecificServerActuallyAsync(server, globalCatalog);
         }
 
-        private string ResolveIdentifier(string identifier) {
+        internal string ResolveIdentifier(string identifier) {
             if (_resolvedIdentifiers.TryGetValue(identifier, out var resolved)) {
                 return resolved;
             }
 
-            if (GetDomainSidFromDomainName(identifier) is (true, var sid)) {
+            // During the backoff, use the identifier itself as the pool key, as a failed lookup does.
+            if (_failedIdentifiers.TryGetValue(identifier, out var retryAfter) && _utcNow() < retryAfter) {
+                return identifier;
+            }
+
+            if (_lookupDomainSid(identifier) is (true, var sid)) {
                 _log.LogDebug("Resolved identifier {Identifier} to {Resolved}", identifier, sid);
                 _resolvedIdentifiers.TryAdd(identifier, sid);
+                _failedIdentifiers.TryRemove(identifier, out _);
                 return sid;
             }
 
+            _failedIdentifiers[identifier] = _utcNow().Add(FailedIdentifierRetryInterval);
             return identifier;
         }
     
@@ -139,7 +156,7 @@ namespace SharpHoundCommonLib {
             if (Cache.GetDomainSidMapping(domainName, out var domainSid)) return (true, domainSid);
 
             try {
-                var entry = new DirectoryEntry($"LDAP://{domainName}").ToDirectoryObject();
+                var entry = Helpers.CreateDirectoryEntry($"LDAP://{domainName}", _ldapConfig);
                 if (entry.TryGetSecurityIdentifier(out var sid)) {
                     Cache.AddDomainSidMapping(domainName, sid);
                     return (true, sid);
@@ -149,17 +166,12 @@ namespace SharpHoundCommonLib {
                 //we expect this to fail sometimes
             }
 
-            if (LdapUtils.GetDomain(domainName, _ldapConfig, out var domainObject))
-                try {
-                    // TODO: MC - Confirm GetDirectoryEntry is not a Blocking External Call
-                    if (domainObject.GetDirectoryEntry().ToDirectoryObject().TryGetSecurityIdentifier(out domainSid)) {
-                        Cache.AddDomainSidMapping(domainName, domainSid);
-                        return (true, domainSid);
-                    }
-                }
-                catch {
-                    //we expect this to fail sometimes (not sure why, but better safe than sorry)
-                }
+            if (LdapUtils.GetDomain(domainName, _ldapConfig, out var domainObject) &&
+                !string.IsNullOrWhiteSpace(domainObject.DomainSid)) {
+                domainSid = domainObject.DomainSid;
+                Cache.AddDomainSidMapping(domainName, domainSid);
+                return (true, domainSid);
+            }
 
             foreach (var name in _translateNames)
                 try {

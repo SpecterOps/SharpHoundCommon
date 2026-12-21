@@ -39,6 +39,28 @@ namespace SharpHoundRPC.NetAPINative
             public Guid TheGuid;
         }
 
+        public enum DsRoleMachineRole
+        {
+            StandaloneWorkstation = 0,
+            MemberWorkstation = 1,
+            StandaloneServer = 2,
+            MemberServer = 3,
+            BackupDomainController = 4,
+            PrimaryDomainController = 5
+        }
+
+        // DSROLE_PRIMARY_DOMAIN_INFO_BASIC
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DsRolePrimaryDomainInfoBasic
+        {
+            public DsRoleMachineRole MachineRole;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.LPWStr)] public string DomainNameFlat;
+            [MarshalAs(UnmanagedType.LPWStr)] public string DomainNameDns;
+            [MarshalAs(UnmanagedType.LPWStr)] public string DomainForestName;
+            public Guid DomainGuid;
+        }
+
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct DomainControllerInfo
         {
